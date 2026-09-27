@@ -1,0 +1,602 @@
+# ATSC 1.0 / 3.0 on Linux with the GTMEDIA HDTV Mate
+
+This wiki describes a complete, open Linux receiver stack for the **GTMEDIA
+(Zenview) HDTV Mate** USB tuner: kernel drivers, tuning tools, and two
+players. The stack watches unencrypted ATSC 3.0 (NextGen TV) and ATSC 1.0
+broadcasts without the vendor's closed Android app.
+
+Everything described here has been run against a live over-the-air ATSC 3.0
+multiplex, both locally on the tuner host and remotely over the LAN:
+
+- HEVC 720p60 video with 12-channel Dolby AC-4 audio, A/V in sync.
+- ATSC 1.0 (8-VSB) with full PSIP parsing and playback.
+
+---
+
+## Contents
+
+1. [How it fits together](#1-how-it-fits-together)
+2. [Hardware](#2-hardware)
+3. [Repositories](#3-repositories)
+4. [Kernel driver](#4-kernel-driver)
+5. [Tuning](#5-tuning)
+6. [Player A: atsc3-player (Python)](#6-player-a-atsc3-player-python)
+7. [Player B: libatsc3 listener (C, terminal UI)](#7-player-b-libatsc3-listener-c-terminal-ui)
+8. [ATSC 1.0 with updateDVB](#8-atsc-10-with-updatedvb)
+9. [AC-4 audio: ffmpeg and mpv](#9-ac-4-audio-ffmpeg-and-mpv)
+10. [Watching from another machine](#10-watching-from-another-machine)
+11. [How ATSC 3.0 delivery works here](#11-how-atsc-30-delivery-works-here)
+12. [What was changed, and why](#12-what-was-changed-and-why)
+13. [Troubleshooting](#13-troubleshooting)
+14. [Known limitations](#14-known-limitations)
+15. [Credits and licensing](#15-credits-and-licensing)
+
+---
+
+## 1. How it fits together
+
+```
+ antenna
+    │  RF (ATSC 1.0 8-VSB or ATSC 3.0 OFDM)
+    ▼
+┌───────────────────────────── kernel ─────────────────────────────┐
+│ it930x.ko   USB bridge (ITE IT930x), firmware, TS transport      │
+│ cxd2878.ko  Sony CXD2878 demod + tuner; unwraps ALP from the TS  │
+│ alp.ko      A/330 ALP parser → IPv4 packets on net device alp0   │
+│                                                                  │
+│ ATSC 1.0 → MPEG-TS on /dev/dvb/adapterN/dvr0                     │
+│ ATSC 3.0 → ordinary UDP multicast on alp0 (LLS, ROUTE, MMTP)     │
+└──────────────────────────────────────────────────────────────────┘
+    │                                   │
+    ▼                                   ▼
+ updateDVB (ATSC 1.0)          atsc3-zap / updateDVB tune + lock
+ PSIP, PID tree, play          then one of:
+                                 • atsc3-player.py  (Python, no deps)
+                                 • libatsc3 listener (C, ncurses TUI)
+                                        │
+                     local mpv / ffplay │ HTTP streams
+                                        ▼
+                            mpv on any LAN machine
+                            (HEVC + AC-4 via jellyfin-ffmpeg)
+```
+
+The key design fact is that the kernel does all of the link-layer work.
+Userspace never sees raw ALP. It sees plain IP multicast on `alp0`, just like
+any other network interface, so service discovery and media reassembly are
+ordinary networking code.
+
+---
+
+## 2. Hardware
+
+| | |
+|---|---|
+| Device | GTMEDIA HDTV Mate (also sold as Zenview HDTV Mate) |
+| USB ID | `048d:9306` (GTMEDIA) or `23e2:2b02` (Zenview) |
+| Bridge | ITE IT930x |
+| Demodulator / tuner | Sony CXD2878 (same silicon as CXD6801) with internal Ascot3 tuner |
+| Standards | ATSC 1.0, ATSC 3.0 (plus DVB-T/T2/C and ISDB-T in the silicon) |
+| Secure element | Microchip ATECC608 at I²C `0xc8` (used for A3SA DRM; **not** used by this stack) |
+
+`048d:9306` is also ITE's generic IT9303 ID. The upstream `dvb_usb_af9035`
+driver claims it for IT9303 + Si2168 boards; see
+[the af9035 hand-off](#the-af9035-hand-off).
+
+Tested hosts: an x86-64 desktop (Linux Mint 22, Manjaro/Arch) and a
+Raspberry Pi 4 (aarch64). Playback clients were other x86-64 Linux machines
+on the LAN.
+
+---
+
+## 3. Repositories
+
+| Repo | What it is | Branch |
+|---|---|---|
+| [majortom9/cxd28xx](https://github.com/majortom9/cxd28xx) | Out-of-tree driver (it930x, cxd2878, alp) plus `atsc3-zap` and `spectrum-test`. Fork of [koreapyj/cxd28xx](https://github.com/koreapyj/cxd28xx) | `main` |
+| [majortom9/media-udl](https://gitlab.com/majortom9/media-udl) | Full kernel tree with the same driver stack **in-tree**, for building a complete kernel | `atsc3-alp-port` |
+| [majortom9/atsc3-player](https://github.com/majortom9/atsc3-player) | Standalone Python ATSC 3.0 player and HTTP restreamer | `master` |
+| [majortom9/libatsc3](https://github.com/majortom9/libatsc3) | Fork of [kansonkong/libatsc3](https://github.com/kansonkong/libatsc3) with fixes for this station/stack, audio restreaming, a scrollable TUI | `master` |
+| [updatelee/updateDVB](https://gitlab.com/updatelee/updateDVB) | Qt DVB/ATSC GUI: tuning, spectrum scan, PSIP/PID tree, playback | `master` |
+| [jellyfin/jellyfin-ffmpeg](https://github.com/jellyfin/jellyfin-ffmpeg) | ffmpeg with an AC-4 decoder (patch 0054); we add patch 0101 | — |
+
+---
+
+## 4. Kernel driver
+
+There are two ways to get the driver. Both give you the same modules
+(`it930x`, `cxd2878`, `alp`) and the same `alp0` interface.
+
+### Option 1: build the whole kernel (in-tree)
+
+The `atsc3-alp-port` branch of media-udl carries the stack in-tree:
+
+- `drivers/media/usb/it930x/`: bridge driver, Kconfig `DVB_USB_IT930X`
+- `drivers/media/dvb-frontends/cxd2878.c` and `alp.c`: selected automatically
+  (`DVB_USB_IT930X` selects `DVB_CXD2878`, which selects `ALP`)
+- `include/uapi/linux/dvb/frontend.h`: defines `SYS_ATSC3`
+
+Enable it in your config:
+
+```
+CONFIG_DVB_USB_IT930X=m
+```
+
+(It is already set in `arch/x86/configs/x86_64-udl_defconfig`.) Then build as
+usual, for example on Debian/Mint:
+
+```sh
+git clone -b atsc3-alp-port https://gitlab.com/majortom9/media-udl.git
+cd media-udl
+cp /boot/config-$(uname -r) .config
+scripts/config -m DVB_USB_IT930X
+make olddefconfig
+make -j$(nproc) bindeb-pkg
+sudo dpkg -i ../linux-image-*.deb ../linux-headers-*.deb ../linux-libc-dev_*.deb
+```
+
+Install `linux-libc-dev` too. Userspace tools (`atsc3-zap`, updateDVB) must
+be compiled against a `frontend.h` that has `SYS_ATSC3`.
+
+### Option 2: out-of-tree modules (cxd28xx)
+
+```sh
+git clone https://github.com/majortom9/cxd28xx.git
+cd cxd28xx
+make
+sudo make install && sudo depmod -a
+```
+
+Or use DKMS (`dkms add/build/install cxd28xx/1.0`); see the repo README.
+
+> **Note.** This fork uses the kernel's real `SYS_ATSC3` enum value, so it
+> must be built against a kernel whose `frontend.h` defines `SYS_ATSC3` (the
+> media-udl kernel above). On a stock distribution kernel, use koreapyj's
+> upstream repo instead, which carries its own compat value. Build that
+> repo's `atsc3-zap` too, so the two agree.
+>
+> On a kernel that enforces module signatures, sign the `.ko` files with the
+> kernel's signing key (`scripts/sign-file sha512 signing_key.pem
+> signing_key.x509 it930x.ko`), or they will not load.
+
+### Firmware
+
+Put the firmware in `/lib/firmware/`:
+
+| File | Source |
+|---|---|
+| `dvb-usb-hdtvmate.fw` | Extracted from the vendor Android app's `liba3_phy_sony.so` with `utils/extract_firmware_hdtvmate.c` (see the cxd28xx README) |
+| `dvb-usb-it9303-01.fw` | From `linux-firmware`. Works too, slightly weaker on ATSC 3.0 |
+
+The vendor app, its libraries and extracted firmware are **not** distributed
+by these repos.
+
+### The af9035 hand-off
+
+Because `048d:9306` is shared, both `dvb_usb_af9035` and `it930x` match it.
+The media-udl kernel resolves this automatically:
+
+1. af9035 probes first. It loads its firmware and looks for an Si2168
+   demodulator.
+2. When none answers, it logs
+   `no Si2168 demodulator found, leaving the device to another driver`
+   and returns `-ENODEV`.
+3. The USB core then offers the device to `it930x`, which finds the firmware
+   already running and registers the frontend and `alp0`.
+
+No blacklist or manual `modprobe` is needed. With the out-of-tree modules on
+a stock kernel, af9035 lacks this change and may claim the device first. If
+`it930x` doesn't bind, blacklist `dvb_usb_af9035`.
+
+### Checking it worked
+
+```sh
+dmesg | grep -iE 'it930x|cxd2878|alp|af9035'
+ls /dev/dvb/adapter*/
+ip link show alp0
+```
+
+You should see a frontend under `/dev/dvb/adapterN/` and an `alp0`
+interface. `ethtool -S alp0` shows ALP protocol counters.
+
+---
+
+## 5. Tuning
+
+A tune must lock the demodulator **and** have `alp0` up before any ATSC 3.0
+IP traffic reaches userspace.
+
+### atsc3-zap (command line)
+
+```sh
+cd cxd28xx/utils
+cc -o atsc3-zap atsc3-zap.c
+sudo setcap cap_net_admin+ep ./atsc3-zap   # lets it bring alp0 up/down
+
+./atsc3-zap 485000000 --plp 0,1 -a 0
+```
+
+```
+Usage: atsc3-zap <freq_hz> [--plp <id>[,<id>...]] [-a <adapter>] [-f <frontend>] [-r]
+  --plp    PLP IDs 0-63, comma-separated for a bonded set; omit for all PLPs
+  -a / -f  adapter / frontend number (default 0)
+  -r       record the full TS to stdout
+```
+
+- It finds the adapter's real `alp` interface itself and brings it up **only
+  after lock**, then down on exit.
+- Enter or Space refreshes the RSSI/SNR readout; `q` or Ctrl+C quits.
+- Keep it running. Closing it releases the frontend.
+
+**PLPs.** An ATSC 3.0 channel carries one or more Physical Layer Pipes.
+Signalling (LLS) is usually on PLP 0 and the media on another. If you tune
+only PLP 0 you see a trickle of LLS packets and nothing plays.
+
+- `--plp 0,1` selects both explicitly.
+- Omitting `--plp` selects auto mode. The driver reads the channel's PLP list
+  from L1-Detail once locked and selects every PLP the channel carries (up to
+  four, LLS PLP first).
+- Don't list a PLP the channel doesn't carry. The demod rejects the whole
+  selection.
+
+### updateDVB (GUI)
+
+updateDVB lists **ATSC3** as a delivery system for this tuner. Leave the PLP
+empty to get auto-PLP, then tune. It does not raise `alp0` itself:
+
+```sh
+sudo ip link set alp0 up
+```
+
+updateDVB's spectrum scan also works on this tuner, including click-to-tune.
+
+### Check traffic is flowing
+
+```sh
+ip link show alp0                               # LOWER_UP, no NO-CARRIER
+watch -n1 cat /sys/class/net/alp0/statistics/rx_packets   # thousands per second
+```
+
+No IP address on `alp0` is needed for the players below: both capture raw.
+
+---
+
+## 6. Player A: atsc3-player (Python)
+
+A single-file ATSC 3.0 ROUTE/DASH receiver: raw capture on `alp0`, its own
+LCT/ALC reassembly, local mpv playback and/or two HTTP live streams. Standard
+library only.
+
+### Setup
+
+```sh
+git clone https://github.com/majortom9/atsc3-player.git
+python3 -m venv --copies ~/atsc3-env
+sudo setcap cap_net_raw+ep "$(readlink -f ~/atsc3-env/bin/python3)"
+cp atsc3-player/atsc3-player.py ~/atsc3-env/
+```
+
+`--copies` matters. Without it, `setcap` would land on the system Python and
+give every Python program raw-socket access.
+
+### Run
+
+```sh
+source ~/atsc3-env/bin/activate
+cd ~/atsc3-env
+python atsc3-player.py alp0                 # local mpv + HTTP
+python atsc3-player.py alp0 --serve-only    # HTTP only
+```
+
+- Positional arguments: `interface target_ip port`. Defaults are
+  `alp0 239.255.29.1 5002`, the ROUTE session of the tested service. Use the
+  `sls_destination_ip_address` of your service from the SLT (the listener TUI
+  shows it).
+- HTTP on port **8080**: `/video.mp4` and `/audio.mp4`. The exact `mpv`
+  command for remote viewing is printed at start-up.
+- Stop with `q` in mpv or Ctrl+C. A second Ctrl+C forces an exit.
+
+### Internals
+
+- The cache is `/tmp/atsc3_cache`: about the last 60 segments, plus init
+  segments (kept across restarts, since the broadcast only resends them on its
+  carousel).
+- Tracks by TSI (`TRACKS` at the top of the script). On the tested station,
+  `100` is HEVC video, `200` English AC-4, `201` Spanish, `300` captions.
+- A carousel restart (`is_retransmission_restart`) finalizes an object, which
+  is how init segments complete.
+- **Segment sanitizer.** A segment that doesn't start with a valid MP4 box is
+  dropped. One whose last `mdat` is short (a lost packet) is zero-padded, so
+  a demuxer reading a pipe stays aligned.
+- Each HTTP viewer joins at the newest segment. Several viewers can watch at
+  once.
+
+The project README has a troubleshooting section for this player.
+
+---
+
+## 7. Player B: libatsc3 listener (C, terminal UI)
+
+`atsc3_listener_metrics_ncurses_httpd_isobmff` is libatsc3's live listener
+with an ncurses dashboard. It shows LLS/SLT, ALC/MMTP statistics and
+bandwidth, plays video locally with ffplay, and serves:
+
+- video on **HTTP :8889**
+- AC-4 audio on **HTTP :8890**
+
+### Build
+
+```sh
+git clone https://github.com/majortom9/libatsc3.git
+cd libatsc3
+# prerequisites: see the upstream README (ncurses, libpcap, pcre2, openssl, cmake,
+# plus the bundled bento and libmicrohttpd builds)
+cd src
+make tools/atsc3_listener_metrics_ncurses_httpd_isobmff
+make tools/atsc3_listener_metrics_ncurses          # stats-only TUI, optional
+sudo setcap cap_net_raw+ep tools/atsc3_listener_metrics_ncurses_httpd_isobmff
+```
+
+**Re-run `setcap` after every rebuild.** Linking writes a new file, and the
+capability doesn't carry over.
+
+### Run
+
+```sh
+cd libatsc3/src/tools
+ATSC3_AUTOPLAY_SERVICE_ID=5002 ./atsc3_listener_metrics_ncurses_httpd_isobmff alp0
+```
+
+| Environment variable | Default | Meaning |
+|---|---|---|
+| `ATSC3_AUTOPLAY_SERVICE_ID` | `5001` | SLT `service_id` to play |
+| `ATSC3_AUTOPLAY_TRACK_PREFIX` | `video-` | File-name prefix of the video Representation |
+| `ATSC3_AUTOPLAY_AUDIO_TRACK_PREFIX` | `a0-a02_2-` | Prefix of the audio Representation; empty disables audio |
+
+The prefixes are station-specific. Look at the file names appearing under
+`route/<service_id>/` while it runs, and pick the video one and the audio
+language you want.
+
+Optional arguments after the interface filter one flow:
+`dev [dst_ip] [dst_port] [packet_id]` (`*` or `-` means any).
+
+The status panel shows `VIDEO: READY on port 8889` and `AUDIO (AC4): READY on
+port 8890` once each track's init segment has been pushed. From a cold start
+this can take a couple of minutes, because it has to wait for the init
+segments on the broadcast carousel.
+
+### Keys
+
+| Key | Action |
+|---|---|
+| ↑ ↓ / `k` `j` | Scroll the SLT service list one line |
+| PgUp / PgDn / Space | Scroll a page |
+| Home / End | Top / bottom |
+| Mouse wheel | Scroll. Hold **Shift** to select text in the terminal |
+| `r` | ROUTE capture mode. Then `s` sets the service ID, `a`/`v` set a manual audio/video TSI/TOI, `p` plays, `x` leaves the mode |
+| `m` | MMT capture mode (same sub-keys) |
+| `d` | Toggle dumping objects to disk |
+| `q` / Ctrl+C | Quit |
+
+Scrolling works inside `r`/`m` modes too, so you can browse the service list
+while choosing an ID.
+
+---
+
+## 8. ATSC 1.0 with updateDVB
+
+ATSC 1.0 needs no ATSC 3.0 machinery. Select **ATSC** (the default for this
+tuner) in updateDVB and tune a channel:
+
+- The PSIP/PID tree fills in (VCT, EIT, program PIDs).
+- The bitrate readout is correct (about 19.4 Mbit/s for a full 8-VSB mux).
+- Play it from updateDVB in VLC or mpv.
+
+The driver streams the **full** TS on single-tuner boards rather than using
+the bridge's hardware PID filter. With the filter, low-rate PSIP PIDs took
+seconds to fill a USB transfer, and updateDVB's table parsing timed out.
+
+Build updateDVB against the same kernel headers as the driver
+(`linux-libc-dev` from the media-udl kernel), so `SYS_ATSC3` matches:
+
+```sh
+git clone https://gitlab.com/updatelee/updateDVB.git
+cd updateDVB && qmake && make -j$(nproc) && ./updateDVB
+```
+
+---
+
+## 9. AC-4 audio: ffmpeg and mpv
+
+US ATSC 3.0 stations commonly use **Dolby AC-4** audio. Stock ffmpeg has no
+AC-4 decoder, but jellyfin-ffmpeg does (patch `0054-add-ac4-decoder-for-atsc-3-0`).
+
+### Patch 0101: don't abort on damaged frames
+
+The AC-4 decoder has hard assertions (`ASSERT_LEVEL 2`) that fire on a
+damaged frame and kill the player with SIGABRT. Over-the-air reception always
+produces the occasional damaged frame. Patch
+`0101-ac4dec-reject-damaged-frames-instead-of-asserting.patch` makes the
+decoder reject them instead:
+
+- a reserved `frame_rate_index` → `AVERROR_INVALIDDATA` (frame dropped)
+- an out-of-range `max_sfb` → that channel is silenced for the frame
+
+Add it to `debian/patches/` and to the end of `debian/patches/series`.
+
+### Build (into your home directory, no system changes)
+
+```sh
+git clone https://github.com/jellyfin/jellyfin-ffmpeg.git jellyfin-ffmpeg-build
+cd jellyfin-ffmpeg-build
+# add 0101 to debian/patches + series, then apply the whole series
+QUILT_PATCHES=debian/patches quilt push -a
+./configure --prefix=$HOME/local/jellyfin-ffmpeg-dev --enable-shared --disable-static \
+            --enable-gpl --enable-version3 --disable-doc --disable-debug
+make -j$(nproc) && make install
+
+git clone https://github.com/mpv-player/mpv.git mpv-build
+cd mpv-build && git checkout v0.40.0
+export PKG_CONFIG_PATH=$HOME/local/jellyfin-ffmpeg-dev/lib/pkgconfig
+meson setup build --prefix=$HOME/local/mpv-ac4 -Dlibmpv=true
+meson compile -C build && meson install -C build
+```
+
+Run it with the matching libraries:
+
+```sh
+LD_LIBRARY_PATH=$HOME/local/jellyfin-ffmpeg-dev/lib $HOME/local/mpv-ac4/bin/mpv ...
+```
+
+`atsc3-player.py` expects exactly these two paths (`start_local_player()`).
+
+On Arch/Manjaro you can instead build ffmpeg and mpv as packages against
+jellyfin-ffmpeg. The requirement is the same: AC-4 decoder plus patch 0101.
+
+mpv may report the AC-4 output as 46034 Hz. That's expected: 1920 samples
+per frame at 23.976 frames/s. It isn't a bug.
+
+VLC has no AC-4 decoder. It plays the video with no sound.
+
+---
+
+## 10. Watching from another machine
+
+Start either player on the tuner host, then on any LAN machine with the AC-4
+capable mpv:
+
+```sh
+# atsc3-player.py
+mpv http://TUNER-HOST:8080/video.mp4 --audio-file=http://TUNER-HOST:8080/audio.mp4
+
+# libatsc3 listener
+mpv http://TUNER-HOST:8889/ --audio-file=http://TUNER-HOST:8890/
+```
+
+Open the ports in the tuner host's firewall if it has one. Each stream is a
+live fragmented MP4, so seeking is not supported. Joining starts at the
+current segment.
+
+---
+
+## 11. How ATSC 3.0 delivery works here
+
+1. **Physical layer → ALP.** The CXD2878 outputs ATSC 3.0 baseband packets
+   wrapped in MPEG-TS ("ALP-div-TS", a CXD2878-specific 3-byte header).
+   `cxd2878.ko` strips that and passes complete ALP packets to `alp.ko`.
+2. **ALP → IP.** `alp.ko` implements A/330: single, segmented and
+   concatenated packets, header extensions. It delivers the IPv4 payloads to
+   the network stack via `netif_rx` on `alp0` (raw IP, no ARP).
+3. **LLS.** Low Level Signalling arrives on `224.0.23.60:4937`. Its **SLT**
+   (Service List Table) lists every service: `service_id`, major.minor
+   channel, name, category (linear A/V, app-based, ESG), and the multicast
+   address of each service's signalling (SLS).
+4. **SLS.** For a ROUTE service, the SLS session (TSI 0) carries the USBD,
+   S-TSID and DASH MPD. Some stations sign it (A/360
+   `multipart/signed`). The S-TSID maps each media component to a ROUTE
+   transport session (TSI).
+5. **ROUTE/LCT/ALC.** Media objects (init segments and DASH media segments)
+   arrive as LCT packets per TSI/TOI. They are reassembled into files. Init
+   segments repeat on a carousel.
+6. **Playback.** An init segment plus the stream of media segments forms a
+   fragmented MP4 that mpv/ffplay play directly, video and audio as separate
+   tracks.
+
+Some of the services in the tested multiplex's SLT (485 MHz, 10 services in all):
+`5001 WNYO 49.1`, `5002 WUTV 29.1`, `5004 WGRZ 2.1`, `5005 ESG`,
+`5006 T2 29.10`, `5007 WIVB 4.1`, `5009 PBTV 29.11`, `5010 GMLOOP 29.20`
+(app-based), `5011 ROXi 29.21` (app-based).
+
+---
+
+## 12. What was changed, and why
+
+### Driver (cxd28xx / media-udl)
+
+| Change | Why |
+|---|---|
+| GTMEDIA USB ID `048d:9306` | The GTMEDIA-branded unit wasn't recognized |
+| Dropped the `SYS_ATSC3 35` compat shim | `#ifndef` can't see an enum; the shim always overrode the kernel's real value, and every ATSC 3.0 tune was rejected |
+| 6 MHz default bandwidth for ATSC 3.0 | Tools that send no bandwidth (updateDVB) indexed a table with a negative index → kernel oops that also wedged the I²C lock |
+| Real auto-PLP | The hardware "auto" mode only works on single-PLP channels, so it delivered PLP 0 (signalling) only. Now the driver reads L1-Detail and selects the carried PLPs |
+| Multi-PLP `stream_id` (one PLP ID per byte) | Enables `--plp 0,1` |
+| Spectrum scan (`FE_GET_SPECTRUM_SCAN`) | Spectrum plot and click-to-tune in updateDVB |
+| Restore the ALP feed when the frontend wakes | Frontend sleep dropped the feed; a GUI that reopens the frontend while `alp0` is up got no data |
+| Full TS on single-tuner boards; drain stale FIFO on stream start | Fixed PSIP parse timeouts and inflated bitrate readouts |
+| af9035 declines `048d:9306` with no Si2168 (media-udl) | Lets both drivers coexist on the shared ID |
+| cxd2878 warning cleanup (media-udl) | Fixed real bugs the warnings hid, e.g. an operator-precedence error in the ATSC 1.0 status check |
+
+### libatsc3
+
+- LLS/ROUTE crash and object-leak fixes; statistics and endpoint state in the UI.
+- Accept signed SLS when signature verification is disabled but no
+  CertificationData is available. Previously every SLS, and so every media
+  object, was dropped on stations that sign.
+- The route file watcher no longer stalls when no HTTP client is connected.
+- A second HTTP output for audio (`:8890`), with track prefixes set by
+  environment variables.
+- Scrollable SLT/service list with a scroll bar in both TUIs.
+
+### jellyfin-ffmpeg
+
+- Patch 0101, see [section 9](#9-ac-4-audio-ffmpeg-and-mpv).
+
+### updateDVB
+
+- `SYS_ATSC3` in the delivery-system list and `isATSC()`. The latter fixed
+  the RF channel lookup when tuning ATSC 3.0.
+
+---
+
+## 13. Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| No `alp0`, no adapter | `dmesg`: firmware missing? Another driver bound the device (`lsusb -t` shows the driver)? |
+| Real lock but no data at all | Look at USB topology (`lsusb -t`, dmesg) before the driver. A marginal hub or port can deliver lock but no stream |
+| Only a few packets per second on `alp0` | Only the signalling PLP is selected. Tune with `--plp 0,1` or leave PLP unset for auto |
+| `alp0` shows `NO-CARRIER` | Not locked, or the interface is down. With updateDVB, `sudo ip link set alp0 up` |
+| "Raw sockets require root privileges or setcap" | `setcap` missing. It's lost on every rebuild or venv recreate |
+| Listener stuck at "waiting for init" | Init segments come on a carousel; allow a couple of minutes. Check `ATSC3_AUTOPLAY_SERVICE_ID` and the track prefixes match files under `route/<id>/` |
+| mpv aborts with `Assertion ... ac4dec.c` | The decoder lacks patch 0101 |
+| Video, no audio | The player has no AC-4 decoder (VLC, stock ffmpeg) |
+| `rmmod` hangs | A process still holds the frontend (`atsc3-zap`, updateDVB, a player). Close it first |
+| ATSC 3.0 tune rejected: "Delivery system N not supported" | The tool and the kernel disagree on `SYS_ATSC3`. Rebuild the tool against the running kernel's headers |
+
+---
+
+## 14. Known limitations
+
+- **DRM-protected (A3SA) channels are not supported.** Use a licensed
+  receiver for those. Unencrypted channels play fine.
+- Signed SLS is accepted **unverified**. Long ALP packets carrying LLS
+  CertificationData arrive truncated, so the signature chain can't be built.
+- A media segment occasionally arrives one packet short. The Python player
+  pads it so playback continues, with a brief glitch. The listener doesn't
+  pad.
+- Only ROUTE/DASH has been exercised live. The tested market is ROUTE-only;
+  the MMT code paths exist but are untested here.
+- updateDVB: terrestrial spectrum scans use the per-channel path rather than
+  the driver's sweep (a leftover point-count check). After TS parsing
+  finishes, the displayed bitrate can creep upward; still being
+  investigated.
+- A single `atsc3-play <freq> --service <name>` command wrapping tune + play
+  doesn't exist yet. It's two steps: tune, then run a player.
+- The Raspberry Pi kernel tree has not yet received the in-tree it930x port.
+  Use the out-of-tree modules there.
+
+---
+
+## 15. Credits and licensing
+
+- **koreapyj** (Yoonji Park): the original cxd28xx driver, `alp.ko` and
+  `atsc3-zap`, GPL-2.0.
+- **Jason Justman** and contributors: libatsc3; **kansonkong**: the fork this
+  one is based on.
+- **Jellyfin** team: jellyfin-ffmpeg and its AC-4 decoder.
+- **updatelee**: updateDVB.
+- Sony's CXD6801 vendor SDK sources were used as a reference for register
+  sequences, such as PLP selection.
+
+Each repository keeps its upstream license. The vendor Android app, its
+libraries and the extracted firmware are the vendor's property and are not
+redistributed.
