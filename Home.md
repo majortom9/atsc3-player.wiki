@@ -94,10 +94,11 @@ on the LAN.
 |---|---|---|
 | [majortom9/cxd28xx](https://github.com/majortom9/cxd28xx) | Out-of-tree driver (it930x, cxd2878, alp) plus `atsc3-zap` and `spectrum-test`. Fork of [koreapyj/cxd28xx](https://github.com/koreapyj/cxd28xx) | `main` |
 | [majortom9/media-udl](https://gitlab.com/majortom9/media-udl) | Full kernel tree with the same driver stack **in-tree**, for building a complete kernel | `atsc3-alp-port` |
-| [majortom9/atsc3-player](https://github.com/majortom9/atsc3-player) | Standalone Python ATSC 3.0 player and HTTP restreamer | `master` |
+| [majortom9/atsc3-player](https://github.com/majortom9/atsc3-player) | Standalone Python ATSC 3.0 player and HTTP restreamer; `packaging/` has the Raspberry Pi ffmpeg/mpv recipes and patch 0101 | `master` |
 | [majortom9/libatsc3](https://github.com/majortom9/libatsc3) | Fork of [kansonkong/libatsc3](https://github.com/kansonkong/libatsc3) with fixes for this station/stack, audio restreaming, a scrollable TUI | `master` |
 | [updatelee/updateDVB](https://gitlab.com/updatelee/updateDVB) | Qt DVB/ATSC GUI: tuning, spectrum scan, PSIP/PID tree, playback | `master` |
-| [jellyfin/jellyfin-ffmpeg](https://github.com/jellyfin/jellyfin-ffmpeg) | ffmpeg with an AC-4 decoder (patch 0054); we add patch 0101 | — |
+| [majortom9/jellyfin-ffmpeg](https://github.com/majortom9/jellyfin-ffmpeg) | ffmpeg with the AC-4 decoder (patch 0054) plus our 0101 fix, for x86_64. Fork of [jellyfin/jellyfin-ffmpeg](https://github.com/jellyfin/jellyfin-ffmpeg) | `atsc3-ac4` |
+| [majortom9/rpi-ffmpeg](https://github.com/majortom9/rpi-ffmpeg) | Raspberry Pi ffmpeg (Pi 4 HEVC hardware decode) with the same AC-4 decoder and fix. Fork of [jc-kynesim/rpi-ffmpeg](https://github.com/jc-kynesim/rpi-ffmpeg) | `ac4` |
 
 ---
 
@@ -412,55 +413,280 @@ cd updateDVB && qmake && make -j$(nproc) && ./updateDVB
 
 ## 9. AC-4 audio: ffmpeg and mpv
 
-US ATSC 3.0 stations commonly use **Dolby AC-4** audio. Stock ffmpeg has no
-AC-4 decoder, but jellyfin-ffmpeg does (patch `0054-add-ac4-decoder-for-atsc-3-0`).
+US ATSC 3.0 stations commonly use **Dolby AC-4** audio. Stock ffmpeg, and so
+stock mpv and VLC, have no AC-4 decoder: you get video with no sound. You need
+an ffmpeg with the AC-4 decoder, and an mpv built against it. This section
+builds both from nothing, for a normal x86_64 PC and for a Raspberry Pi.
 
-### Patch 0101: don't abort on damaged frames
+### Where the AC-4 decoder comes from
 
-The AC-4 decoder has hard assertions (`ASSERT_LEVEL 2`) that fire on a
-damaged frame and kill the player with SIGABRT. Over-the-air reception always
-produces the occasional damaged frame. Patch
-`0101-ac4dec-reject-damaged-frames-instead-of-asserting.patch` makes the
-decoder reject them instead:
+| Piece | What it is | Where it lives |
+|---|---|---|
+| Patch `0054-add-ac4-decoder-for-atsc-3-0.patch` | The AC-4 decoder itself, from the Jellyfin project | `debian/patches/` of [jellyfin/jellyfin-ffmpeg](https://github.com/jellyfin/jellyfin-ffmpeg), tag `v8.1.2-5` |
+| Patch `0101-ac4dec-reject-damaged-frames-instead-of-asserting.patch` | Our fix, see below | Added to that series in the fork below; also in `packaging/patches/` of [atsc3-player](https://github.com/majortom9/atsc3-player) |
+| [majortom9/jellyfin-ffmpeg](https://github.com/majortom9/jellyfin-ffmpeg), branch `atsc3-ac4` | jellyfin-ffmpeg `v8.1.2-5` with 0101 appended to `debian/patches/series`: the full patch series, 0054 and 0101 included, ready to apply | **Use this on x86_64** |
+| [majortom9/rpi-ffmpeg](https://github.com/majortom9/rpi-ffmpeg), branch `ac4` | Raspberry Pi's ffmpeg fork (`test/8.1.2/main`, which drives the Pi 4's HEVC hardware decoder) with 0054 and 0101 already applied as two commits | **Use this on a Raspberry Pi** |
 
-- a reserved `frame_rate_index` → `AVERROR_INVALIDDATA` (frame dropped)
-- an out-of-range `max_sfb` → that channel is silenced for the frame
+Both are ffmpeg 8.1.2. Everything is installed **next to** your system
+ffmpeg, never over it. Your distribution's ffmpeg keeps serving everything
+else (browsers, other players), and nothing else is affected.
 
-Add it to `debian/patches/` and to the end of `debian/patches/series`.
+**Patch 0101: don't abort on damaged frames.** The AC-4 decoder uses hard
+assertions (`ASSERT_LEVEL 2`) that kill the whole player with SIGABRT when a
+frame is damaged. Over-the-air reception always delivers the occasional
+damaged frame, so without 0101 mpv crashes sooner or later. With it:
 
-### Build (into your home directory, no system changes)
+- a reserved `frame_rate_index` → `AVERROR_INVALIDDATA` (that frame is dropped)
+- an out-of-range `max_sfb` → that channel is silent for that frame
+
+### x86_64 (Ubuntu, Linux Mint, Arch, Manjaro)
+
+Everything goes into `~/local`: nothing needs root except installing the
+build dependencies. `atsc3-player.py` looks for exactly these two paths:
+
+- `~/local/jellyfin-ffmpeg-dev` (ffmpeg)
+- `~/local/mpv-ac4` (mpv)
+
+**1. Build dependencies.**
+
+Ubuntu 24.04 / Linux Mint 22 (Debian uses the same package names, but that list hasn't been tested there):
 
 ```sh
-git clone https://github.com/jellyfin/jellyfin-ffmpeg.git jellyfin-ffmpeg-build
-cd jellyfin-ffmpeg-build
-# add 0101 to debian/patches + series, then apply the whole series
-QUILT_PATCHES=debian/patches quilt push -a
-./configure --prefix=$HOME/local/jellyfin-ffmpeg-dev --enable-shared --disable-static \
-            --enable-gpl --enable-version3 --disable-doc --disable-debug
+sudo apt install build-essential git nasm pkg-config meson ninja-build \
+  libplacebo-dev libass-dev libdrm-dev libegl-dev libegl1-mesa-dev libgl-dev \
+  libgbm-dev libwayland-dev wayland-protocols libxkbcommon-dev libx11-dev \
+  libxext-dev libxinerama-dev libxpresent-dev libxrandr-dev libxss-dev \
+  libxv-dev libvulkan-dev libva-dev libvdpau-dev libpulse-dev libasound2-dev \
+  libpipewire-0.3-dev liblcms2-dev libjpeg-dev zlib1g-dev libuchardet-dev \
+  libarchive-dev libbluray-dev libdvdnav-dev libcdio-paranoia-dev \
+  librubberband-dev libzimg-dev libsdl2-dev libsixel-dev libmujs-dev
+```
+
+(This is the list from a working Linux Mint 22 build. mpv 0.40 needs meson
+1.3 or newer; Mint 22's package is 1.3.2.)
+
+Arch / Manjaro:
+
+```sh
+sudo pacman -S --needed base-devel git nasm meson ninja wayland-protocols vulkan-headers mpv
+```
+
+Installing the distribution's `mpv` is the easy way to get every library mpv
+links against, headers included. The build below doesn't use it or change it.
+
+**2. ffmpeg with AC-4.**
+
+```sh
+mkdir -p ~/src && cd ~/src
+git clone -b atsc3-ac4 --depth 1 https://github.com/majortom9/jellyfin-ffmpeg.git
+cd jellyfin-ffmpeg
+
+# apply the whole jellyfin patch series (0054 and 0101 included), in order
+while read -r p; do
+  case "$p" in ''|\#*) continue ;; esac
+  patch -Np1 -i "debian/patches/$p" || break
+done < debian/patches/series
+ls libavcodec/ac4dec.c          # present = the AC-4 decoder is in
+
+./configure --prefix=$HOME/local/jellyfin-ffmpeg-dev \
+  --enable-shared --disable-static \
+  --enable-gpl --enable-version3 --disable-doc --disable-debug \
+  --extra-ldflags="-Wl,-rpath,$HOME/local/jellyfin-ffmpeg-dev/lib"
 make -j$(nproc) && make install
 
-git clone https://github.com/mpv-player/mpv.git mpv-build
-cd mpv-build && git checkout v0.40.0
-export PKG_CONFIG_PATH=$HOME/local/jellyfin-ffmpeg-dev/lib/pkgconfig
-meson setup build --prefix=$HOME/local/mpv-ac4 -Dlibmpv=true
-meson compile -C build && meson install -C build
+~/local/jellyfin-ffmpeg-dev/bin/ffmpeg -hide_banner -decoders | grep ac4
 ```
 
-Run it with the matching libraries:
+The last line should print `A....D ac4  AC-4`. Configure autodetects the
+libraries installed in step 1 (VA-API and so on) and skips what's missing.
+The `rpath` lets programs find these libraries without `LD_LIBRARY_PATH`.
+
+**3. mpv against it.**
 
 ```sh
-LD_LIBRARY_PATH=$HOME/local/jellyfin-ffmpeg-dev/lib $HOME/local/mpv-ac4/bin/mpv ...
+cd ~/src
+git clone -b v0.40.0 --depth 1 https://github.com/mpv-player/mpv.git mpv-ac4
+cd mpv-ac4
+PKG_CONFIG_PATH=$HOME/local/jellyfin-ffmpeg-dev/lib/pkgconfig \
+LDFLAGS="-Wl,-rpath,$HOME/local/jellyfin-ffmpeg-dev/lib" \
+  meson setup build --prefix=$HOME/local/mpv-ac4
+meson compile -C build && meson install -C build
+
+ldd ~/local/mpv-ac4/bin/mpv | grep avcodec     # must point into ~/local/jellyfin-ffmpeg-dev
 ```
 
-`atsc3-player.py` expects exactly these two paths (`start_local_player()`).
+`PKG_CONFIG_PATH` makes meson pick up this ffmpeg instead of the system's.
+If the `ldd` line shows `/usr/lib…`, it built against the wrong one: delete
+`build/` and run the `meson setup` line again exactly as shown.
 
-On Arch/Manjaro you can instead build ffmpeg and mpv as packages against
-jellyfin-ffmpeg. The requirement is the same: AC-4 decoder plus patch 0101.
+v0.40.0 is the version tested on x86_64 with this ffmpeg.
 
-mpv may report the AC-4 output as 46034 Hz. That's expected: 1920 samples
-per frame at 23.976 frames/s. It isn't a bug.
+**4. Try it.** With a player serving on the tuner host
+([section 10](#10-watching-from-another-machine)):
 
-VLC has no AC-4 decoder. It plays the video with no sound.
+```sh
+~/local/mpv-ac4/bin/mpv http://TUNER-HOST:8889/ --audio-file=http://TUNER-HOST:8890/
+```
+
+The terminal shows `Audio --aid=1 (ac4 …)` and no `Assertion` crash.
+
+### Raspberry Pi (Arch Linux ARM, 32-bit armv7h)
+
+On a Pi 4, use the `rpi-ffmpeg` fork. It decodes the broadcast's HEVC Main 10
+video on the Pi's hardware decoder (`rpi-hevc-dec`), and AC-4 in software.
+Measured on a Pi 4 with the tested 720p60 channel:
+
+| | Software HEVC | Hardware HEVC (`--hwdec=drm`) |
+|---|---|---|
+| Decode speed | 77 fps (1.28× real time) | 102 fps (1.7×) |
+| CPU | ~3 of 4 cores | ~1 core |
+
+A Pi 3B has no HEVC hardware and can't decode 720p60 HEVC in software. Use a
+Pi 3B as a tuner and server only ([section 10](#10-watching-from-another-machine),
+*Serve only*).
+
+**Check the userland first.** These packages are for 32-bit (`armv7h`)
+userspace. A Pi 4 can run a 64-bit kernel with 32-bit userspace, so check
+pacman, not `uname`:
+
+```sh
+pacman-conf Architecture        # must list armv7h
+```
+
+The recipes are in the atsc3-player repo, under
+[`packaging/rpi/`](https://github.com/majortom9/atsc3-player/tree/master/packaging/rpi):
+
+| File | Purpose |
+|---|---|
+| `rpi-ffmpeg-ac4/PKGBUILD` | rpi-ffmpeg + AC-4 → `/usr/lib/rpi-ffmpeg-ac4` |
+| `rpi-ffmpeg-ac4/make-sysroot.sh` | Copies libdrm/libudev from a Pi (cross builds only) |
+| `mpv-ac4/PKGBUILD` | mpv 0.41.0 against it → `/usr/lib/mpv-ac4`, command `mpv-ac4` |
+| `makepkg-armv7h`, `makepkg-armv7h.conf` | makepkg wrapper for cross-compiling on x86_64 |
+
+**1. rpi-ffmpeg-ac4.** Build it on the Pi itself, or much faster on an x86_64
+Arch/Manjaro PC. Both produce the same package.
+
+*On the Pi (nothing else needed, but slow):*
+
+```sh
+sudo pacman -S --needed base-devel git pkgconf libdrm systemd-libs
+git clone https://github.com/majortom9/atsc3-player.git
+cd atsc3-player/packaging/rpi/rpi-ffmpeg-ac4
+makepkg -si
+```
+
+*Cross-compiling on x86_64 Arch/Manjaro:*
+
+Get the 32-bit ARM Linux toolchain into `/opt`. Its glibc (2.42) must not be
+newer than the Pi's; check on the Pi with `ldd --version`.
+
+```sh
+cd /tmp
+f=arm-gnu-toolchain-15.2.rel1-x86_64-arm-none-linux-gnueabihf.tar.xz
+u=https://developer.arm.com/-/media/Files/downloads/gnu/15.2.rel1/binrel
+curl -LO $u/$f && curl -LO $u/$f.sha256asc
+sha256sum -c $f.sha256asc
+sudo tar -xf $f -C /opt
+```
+
+A bare-metal `arm-none-eabi` toolchain, like the one used for Pi kernels,
+**cannot** build this: it has no glibc.
+
+Then build and copy the package over:
+
+```sh
+sudo pacman -S --needed base-devel git pkgconf
+git clone https://github.com/majortom9/atsc3-player.git
+cd atsc3-player/packaging/rpi/rpi-ffmpeg-ac4
+./make-sysroot.sh alarm@PI-HOST      # copies libdrm + libudev from the Pi
+../makepkg-armv7h -f
+scp rpi-ffmpeg-ac4-*-armv7h.pkg.tar.zst alarm@PI-HOST:
+ssh alarm@PI-HOST 'sudo pacman -U ~/rpi-ffmpeg-ac4-*-armv7h.pkg.tar.zst'
+```
+
+Check it on the Pi:
+
+```sh
+/usr/lib/rpi-ffmpeg-ac4/bin/ffmpeg -hide_banner -decoders | grep -E ' ac4 | hevc '
+/usr/lib/rpi-ffmpeg-ac4/bin/ffmpeg -hide_banner -hwaccels      # lists drm
+```
+
+**2. mpv-ac4, on the Pi.** mpv needs the Pi's own display, GPU and audio
+libraries, so build it on the Pi. Installing the distribution's `mpv` pulls
+all of them in:
+
+```sh
+sudo pacman -S --needed base-devel git meson ninja python wayland-protocols vulkan-headers mpv
+cd atsc3-player/packaging/rpi/mpv-ac4
+makepkg -si
+```
+
+The PKGBUILD stops with an error if mpv linked the system ffmpeg instead of
+`rpi-ffmpeg-ac4`. It also turns off `caca` and `sndio`, which mpv would
+otherwise pick up if they happen to be installed.
+
+The package ships its own defaults in `/usr/lib/mpv-ac4/etc/mpv/mpv.conf`.
+Only `mpv-ac4` reads that file, and `~/.config/mpv` still overrides it:
+
+```
+vo=gpu
+hwdec=drm
+profile=fast
+```
+
+Why each one matters on a Pi 4:
+
+- **`vo=gpu`, not the default `gpu-next`.** With `gpu-next` (libplacebo),
+  mpv leaks a GPU fence file descriptor (`anon_inode:sync_file`) for frames
+  on this setup (Mesa V3D, X11). After about 75 seconds it hits the 1024
+  open-file limit, logs `Failed to duplicate dmabuf fd: Too many open files`,
+  and most frames fail to render. `gpu` doesn't leak.
+- **`hwdec=drm`** uses `rpi-hevc-dec` via rpi-ffmpeg. The decoder threads
+  stay at a few percent of CPU.
+- **`profile=fast`** uses bilinear scaling. The default high-quality
+  scalers are too heavy for the V3D GPU with 10-bit 720p60.
+
+**3. Try it.** On the Pi's own desktop (X11 forwarding over ssh is far too
+slow for 60 fps video):
+
+```sh
+mpv-ac4 http://TUNER-HOST:8889/ --audio-file=http://TUNER-HOST:8890/
+```
+
+The terminal should say `Using hardware decoding (drm)`, `VO: [gpu]` and
+`AO: [pipewire]` (or `[pulse]`). If you get sound but no picture, use
+`--hwdec=drm-copy`. It copies each frame back to normal memory, which costs
+about one core, but works with any display setup.
+
+**What to expect.** Measured on a Pi 4 (MATE desktop, 1920×1080 monitor at
+60 Hz), with 720p59.94 HEVC Main 10:
+
+| Picture size | Compositing on | Compositing off |
+|---|---|---|
+| 1280×720 window (native size) | ~60 fps, smooth | 60 fps, no drops |
+| 1920×1080 fullscreen | ~29 fps | ~52 fps, still visibly uneven |
+
+So:
+
+- **Watch at native size** for smooth playback. Don't set `autofit-smaller`
+  in your mpv config: it enlarges the 720p window and brings the drops back.
+- **Turn the window manager's compositing off.** On MATE:
+  `gsettings set org.mate.Marco.general compositing-manager false`.
+- Full screen doesn't reach a steady 60 fps on a Pi 4 under X11. Switching
+  the monitor itself to 720p (`xrandr --output HDMI-1 --mode 1280x720`), so
+  the monitor does the scaling, may help but hasn't been tested.
+- mpv's `I` key (stats overlay) shows dropped frames. `--input-ipc-server`
+  plus `--log-file` let you read the counters and logs from another machine.
+
+If sound goes to the headphone jack instead of the monitor, pick the HDMI
+output in the desktop's sound settings, or run
+`pactl set-default-sink alsa_output.platform-fef00700.hdmi.hdmi-stereo`.
+
+### Notes
+
+- mpv may report the AC-4 output rate as 46034 Hz. That's expected (1920
+  samples per frame at 23.976 frames/s), not a bug.
+- VLC has no AC-4 decoder. It plays the video with no sound.
 
 ---
 
@@ -601,6 +827,11 @@ Some of the services in the tested multiplex's SLT (485 MHz, 10 services in all)
   (Pi 4 and Pi 3B), but hasn't yet been tested with the tuner on a Pi.
   Watching on the Pi itself needs an AC-4 capable ffmpeg and mpv built for
   it; for the Pi-at-the-antenna setup, serve-only needs neither.
+- Raspberry Pi 4 local playback works (hardware HEVC + AC-4, confirmed
+  2026-09-29), but only native-size 720p is smooth. Fullscreen 1080p under
+  X11 tops out around 52 fps with compositing off. mpv's `gpu-next` output
+  leaks fence descriptors on this setup, so use `vo=gpu` (the mpv-ac4
+  package's default).
 
 ---
 
