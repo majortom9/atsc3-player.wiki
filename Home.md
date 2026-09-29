@@ -210,7 +210,7 @@ IP traffic reaches userspace.
 ```sh
 cd cxd28xx/utils
 cc -o atsc3-zap atsc3-zap.c
-sudo setcap cap_net_admin+ep ./atsc3-zap   # lets it bring alp0 up/down
+sudo setcap cap_net_admin+ep ./atsc3-zap   # lets it bring alp0 up/down; redo after every rebuild
 
 ./atsc3-zap 485000000 --plp 0,1 -a 0
 ```
@@ -224,7 +224,10 @@ Usage: atsc3-zap <freq_hz> [--plp <id>[,<id>...]] [-a <adapter>] [-f <frontend>]
 
 - It finds the adapter's real `alp` interface itself and brings it up **only
   after lock**, then down on exit.
-- Enter or Space refreshes the RSSI/SNR readout; `q` or Ctrl+C quits.
+- It prints a stats line (signal strength, SNR, bit errors) once when it
+  locks, and again after a lock loss. After that, press Enter or Space for a
+  fresh one. There's no timer, because each stats read is I²C traffic over
+  the same USB link as the stream. `q` or Ctrl+C quits.
 - Keep it running. Closing it releases the frontend.
 
 **PLPs.** An ATSC 3.0 channel carries one or more Physical Layer Pipes.
@@ -351,6 +354,8 @@ ATSC3_AUTOPLAY_SERVICE_ID=5002 ./atsc3_listener_metrics_ncurses_httpd_isobmff al
 | `ATSC3_AUTOPLAY_SERVICE_ID` | `5001` | SLT `service_id` to play |
 | `ATSC3_AUTOPLAY_TRACK_PREFIX` | `video-` | File-name prefix of the video Representation |
 | `ATSC3_AUTOPLAY_AUDIO_TRACK_PREFIX` | `a0-a02_2-` | Prefix of the audio Representation; empty disables audio |
+| `ATSC3_PLAYER_DISABLE` | unset | Set to anything to skip the local player: HTTP only, nothing decoded on this machine |
+| `ATSC3_PLAYER_BIN` | `ffplay` | Local player to launch; anything other than `ffplay` gets the stream on stdin (`<bin> -`) |
 
 The prefixes are station-specific. Look at the file names appearing under
 `route/<service_id>/` while it runs, and pick the video one and the audio
@@ -476,6 +481,17 @@ Open the ports in the tuner host's firewall if it has one. Each stream is a
 live fragmented MP4, so seeking is not supported. Joining starts at the
 current segment.
 
+**Serve only.** When nobody watches on the tuner host itself (for example a
+Raspberry Pi at the antenna), stop it decoding anything:
+
+```sh
+python atsc3-player.py alp0 --serve-only
+ATSC3_PLAYER_DISABLE=1 ATSC3_AUTOPLAY_SERVICE_ID=5002 ./atsc3_listener_metrics_ncurses_httpd_isobmff alp0
+```
+
+The tuner host then only captures, reassembles and serves. All HEVC and AC-4
+decoding happens in mpv on the viewing machine.
+
 ---
 
 ## 11. How ATSC 3.0 delivery works here
@@ -581,8 +597,10 @@ Some of the services in the tested multiplex's SLT (485 MHz, 10 services in all)
   investigated.
 - A single `atsc3-play <freq> --service <name>` command wrapping tune + play
   doesn't exist yet. It's two steps: tune, then run a player.
-- The Raspberry Pi kernel tree has not yet received the in-tree it930x port.
-  Use the out-of-tree modules there.
+- Raspberry Pi: the in-tree it930x port is in the rpi72 kernel packages
+  (Pi 4 and Pi 3B), but hasn't yet been tested with the tuner on a Pi.
+  Watching on the Pi itself needs an AC-4 capable ffmpeg and mpv built for
+  it; for the Pi-at-the-antenna setup, serve-only needs neither.
 
 ---
 
