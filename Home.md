@@ -82,9 +82,10 @@ ordinary networking code.
 driver claims it for IT9303 + Si2168 boards; see
 [the af9035 hand-off](#the-af9035-hand-off).
 
-Tested hosts: an x86-64 desktop (Linux Mint 22, Manjaro/Arch) and a
-Raspberry Pi 4 (aarch64). Playback clients were other x86-64 Linux machines
-on the LAN.
+Tested hosts: x86-64 desktops (Linux Mint 22, Manjaro/Arch) and a
+Raspberry Pi 4 (64-bit kernel, 32-bit Arch Linux ARM userland), each running
+the tuner, `atsc3-zap` and the listener. Playback clients were x86-64 Linux
+machines on the LAN; the Pi 4 has also played locally.
 
 ---
 
@@ -329,15 +330,65 @@ bandwidth, plays video locally with ffplay, and serves:
 
 ### Build
 
+The listener builds the same way on x86_64 and on a Raspberry Pi (it was
+built natively on a Pi 4 with 32-bit Arch Linux ARM). Besides the usual
+libraries it needs **Bento4**'s `libap4.a`, which you build yourself.
+
+**1. Build dependencies.**
+
+Arch / Manjaro / Arch Linux ARM (tested):
+
 ```sh
-git clone https://github.com/majortom9/libatsc3.git
-cd libatsc3
-# prerequisites: see the upstream README (ncurses, libpcap, pcre2, openssl, cmake,
-# plus the bundled bento and libmicrohttpd builds)
-cd src
-make tools/atsc3_listener_metrics_ncurses_httpd_isobmff
-make tools/atsc3_listener_metrics_ncurses          # stats-only TUI, optional
+sudo pacman -S --needed base-devel git cmake libpcap libmicrohttpd openssl pcre2 ncurses zlib
+```
+
+Ubuntu / Debian / Linux Mint (the usual package names for the same
+libraries; this exact list hasn't been tested):
+
+```sh
+sudo apt install build-essential git cmake libpcap-dev libmicrohttpd-dev \
+  libssl-dev libpcre2-dev libncurses-dev zlib1g-dev
+```
+
+The system libmicrohttpd and OpenSSL are used. The `libmicrohttpd` and
+`openssl` folders inside libatsc3 don't need building.
+
+**2. Get libatsc3.**
+
+```sh
+mkdir -p ~/src && cd ~/src
+git clone --depth 1 https://github.com/majortom9/libatsc3.git
+```
+
+`--depth 1` skips the repository's 1.5 GB history. The submodules aren't
+needed for the listener.
+
+**3. Bento4 (`libap4.a`).** Build the Bento4 version that matches the
+headers in `libatsc3/bento/include`: **`v1.5.1-628`**. Newer versions differ
+(`v1.5.1-629` already changes two of those headers).
+
+```sh
+cd ~/src
+git clone --depth 1 -b v1.5.1-628 https://github.com/axiomatic-systems/Bento4.git Bento4-1.5.1-628
+cd Bento4-1.5.1-628 && mkdir cmakebuild && cd cmakebuild
+cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+      -DCMAKE_POLICY_VERSION_MINIMUM=3.5 ..
+make -j$(nproc) ap4
+cp libap4.a ~/src/libatsc3/bento/lib/
+```
+
+`CMAKE_POLICY_VERSION_MINIMUM` is needed with CMake 4, which refuses the
+2019 project's old minimum version. The C++20 template warnings during the
+build are harmless.
+
+**4. Build the listener.**
+
+```sh
+cd ~/src/libatsc3/src
+make -j$(nproc) tools/atsc3_listener_metrics_ncurses_httpd_isobmff
+make -j$(nproc) tools/atsc3_listener_metrics_ncurses          # stats-only TUI, optional
 sudo setcap cap_net_raw+ep tools/atsc3_listener_metrics_ncurses_httpd_isobmff
+sudo setcap cap_net_raw+ep tools/atsc3_listener_metrics_ncurses
 ```
 
 **Re-run `setcap` after every rebuild.** Linking writes a new file, and the
@@ -598,10 +649,10 @@ Then build and copy the package over:
 sudo pacman -S --needed base-devel git pkgconf
 git clone https://github.com/majortom9/atsc3-player.git
 cd atsc3-player/packaging/rpi/rpi-ffmpeg-ac4
-./make-sysroot.sh alarm@PI-HOST      # copies libdrm + libudev from the Pi
+./make-sysroot.sh USER@PI-HOST      # copies libdrm + libudev from the Pi
 ../makepkg-armv7h -f
-scp rpi-ffmpeg-ac4-*-armv7h.pkg.tar.zst alarm@PI-HOST:
-ssh alarm@PI-HOST 'sudo pacman -U ~/rpi-ffmpeg-ac4-*-armv7h.pkg.tar.zst'
+scp rpi-ffmpeg-ac4-*-armv7h.pkg.tar.zst USER@PI-HOST:
+ssh USER@PI-HOST 'sudo pacman -U ~/rpi-ffmpeg-ac4-*-armv7h.pkg.tar.zst'
 ```
 
 Check it on the Pi:
@@ -823,10 +874,13 @@ Some of the services in the tested multiplex's SLT (485 MHz, 10 services in all)
   investigated.
 - A single `atsc3-play <freq> --service <name>` command wrapping tune + play
   doesn't exist yet. It's two steps: tune, then run a player.
-- Raspberry Pi: the in-tree it930x port is in the rpi72 kernel packages
-  (Pi 4 and Pi 3B), but hasn't yet been tested with the tuner on a Pi.
-  Watching on the Pi itself needs an AC-4 capable ffmpeg and mpv built for
-  it; for the Pi-at-the-antenna setup, serve-only needs neither.
+- Raspberry Pi: the in-tree it930x stack is in the rpi72 kernel packages
+  (Pi 4 and Pi 3B). On a Pi 4 it's tested with the tuner (2026-09-29): the
+  af9035 → it930x hand-off, `atsc3-zap` and the listener serving to mpv on
+  another machine, with 0 ALC parse errors. The Pi 3B kernel is built but
+  hasn't been tested with the tuner. Watching on the Pi itself needs an
+  AC-4 capable ffmpeg and mpv built for it; the Pi-at-the-antenna,
+  serve-only setup needs neither.
 - Raspberry Pi 4 local playback works (hardware HEVC + AC-4, confirmed
   2026-09-29), but only native-size 720p is smooth. Fullscreen 1080p under
   X11 tops out around 52 fps with compositing off. mpv's `gpu-next` output
