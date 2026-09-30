@@ -817,6 +817,7 @@ Some of the services in the tested multiplex's SLT (485 MHz, 10 services in all)
 | Full TS on single-tuner boards; drain stale FIFO on stream start | Fixed PSIP parse timeouts and inflated bitrate readouts |
 | af9035 declines `048d:9306` with no Si2168 (media-udl) | Lets both drivers coexist on the shared ID |
 | cxd2878 warning cleanup (media-udl) | Fixed real bugs the warnings hid, e.g. an operator-precedence error in the ATSC 1.0 status check |
+| Log each ATSC 3.0 PLP's modulation, code rate and FEC type on lock | See at a glance what the station sends, e.g. `ATSC3 PLP 0: 16QAM-NUC, code rate 9/15, BCH+LDPC 64K` (signalling) and `PLP 1: 256QAM-NUC, code rate 11/15` (the TV services); printed once per lock and again after a relock |
 
 ### libatsc3
 
