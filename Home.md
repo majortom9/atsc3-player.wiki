@@ -836,6 +836,7 @@ Some of the services in the tested multiplex's SLT (485 MHz, 10 services in all)
 | af9035 declines `048d:9306` with no Si2168 (media-udl) | Lets both drivers coexist on the shared ID |
 | cxd2878 warning cleanup (media-udl) | Fixed real bugs the warnings hid, e.g. an operator-precedence error in the ATSC 1.0 status check |
 | Log each ATSC 3.0 PLP's modulation, code rate and FEC type on lock | See at a glance what the station sends, e.g. `ATSC3 PLP 0: 16QAM-NUC, code rate 9/15, BCH+LDPC 64K` (signalling) and `PLP 1: 256QAM-NUC, code rate 11/15` (the TV services); printed once per lock and again after a relock |
+| `alp.c`: count the 5-byte signalling information header of link-layer signalling packets (A/330 §5.3) | Every LMT (several a second) was framed 5 bytes short, so the parser lost sync until the next start-of-packet pointer and sometimes swallowed the IP packet after it: about 9 IP packets a minute across the multiplex (SLT and service media), with clean RF and USB. After the fix: 0 framing errors and no lost packets |
 
 ### libatsc3
 
@@ -883,9 +884,9 @@ Some of the services in the tested multiplex's SLT (485 MHz, 10 services in all)
   receiver for those. Unencrypted channels play fine.
 - Signed SLS is accepted **unverified**. Long ALP packets carrying LLS
   CertificationData arrive truncated, so the signature chain can't be built.
-- ROUTE packets are occasionally lost before they reach the player (on the
-  tested setup, roughly one audio and several video packets every couple of
-  minutes; where exactly they're lost is still being investigated). Both
+- Until the `alp.c` signalling-header fix (section 12), about one service
+  packet a minute was lost inside the driver. With the fix, a 6-minute test
+  lost none. If packets are still lost (weak signal, an older driver), both
   players keep going: a damaged audio frame costs about a second of silence
   with patch 0102, and a damaged video frame a brief glitch.
 - Only ROUTE/DASH has been exercised live. The tested market is ROUTE-only;
