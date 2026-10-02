@@ -95,10 +95,10 @@ machines on the LAN; the Pi 4 has also played locally.
 |---|---|---|
 | [majortom9/cxd28xx](https://github.com/majortom9/cxd28xx) | Out-of-tree driver (it930x, cxd2878, alp) plus `atsc3-zap` and `spectrum-test`. Fork of [koreapyj/cxd28xx](https://github.com/koreapyj/cxd28xx) | `main` |
 | [majortom9/media-udl](https://gitlab.com/majortom9/media-udl) | Full kernel tree with the same driver stack **in-tree**, for building a complete kernel | `atsc3-alp-port` |
-| [majortom9/atsc3-player](https://github.com/majortom9/atsc3-player) | Standalone Python ATSC 3.0 player and HTTP restreamer; `packaging/` has the Raspberry Pi ffmpeg/mpv recipes and patch 0101 | `master` |
+| [majortom9/atsc3-player](https://github.com/majortom9/atsc3-player) | Standalone Python ATSC 3.0 player and HTTP restreamer; `packaging/` has the Raspberry Pi ffmpeg/mpv recipes and patches 0101/0102 | `master` |
 | [majortom9/libatsc3](https://github.com/majortom9/libatsc3) | Fork of [kansonkong/libatsc3](https://github.com/kansonkong/libatsc3) with fixes for this station/stack, audio restreaming, a scrollable TUI | `master` |
 | [updatelee/updateDVB](https://gitlab.com/updatelee/updateDVB) | Qt DVB/ATSC GUI: tuning, spectrum scan, PSIP/PID tree, playback | `master` |
-| [majortom9/jellyfin-ffmpeg](https://github.com/majortom9/jellyfin-ffmpeg) | ffmpeg with the AC-4 decoder (patch 0054) plus our 0101 fix, for x86_64. Fork of [jellyfin/jellyfin-ffmpeg](https://github.com/jellyfin/jellyfin-ffmpeg) | `atsc3-ac4` |
+| [majortom9/jellyfin-ffmpeg](https://github.com/majortom9/jellyfin-ffmpeg) | ffmpeg with the AC-4 decoder (patch 0054) plus our 0101/0102 fixes, for x86_64. Fork of [jellyfin/jellyfin-ffmpeg](https://github.com/jellyfin/jellyfin-ffmpeg) | `atsc3-ac4` |
 | [majortom9/rpi-ffmpeg](https://github.com/majortom9/rpi-ffmpeg) | Raspberry Pi ffmpeg (Pi 4 HEVC hardware decode) with the same AC-4 decoder and fix. Fork of [jc-kynesim/rpi-ffmpeg](https://github.com/jc-kynesim/rpi-ffmpeg) | `ac4` |
 
 ---
@@ -309,9 +309,13 @@ python atsc3-player.py alp0 --serve-only    # HTTP only
   `100` is HEVC video, `200` English AC-4, `201` Spanish, `300` captions.
 - A carousel restart (`is_retransmission_restart`) finalizes an object, which
   is how init segments complete.
-- **Segment sanitizer.** A segment that doesn't start with a valid MP4 box is
-  dropped. One whose last `mdat` is short (a lost packet) is zero-padded, so
-  a demuxer reading a pipe stays aligned.
+- **Packets are placed by `start_offset`**, ROUTE's byte offset of each
+  packet within its object. A lost packet leaves a zero-filled hole in place
+  and damages only the frame it falls in; nothing after it shifts.
+- **Segment sanitizer.** A segment that doesn't start with a valid MP4 box
+  (for example, one whose first packet was lost) is dropped. One whose last
+  packet was lost is zero-padded to its declared size, so a demuxer reading
+  a pipe stays aligned.
 - Each HTTP viewer joins at the newest segment. Several viewers can watch at
   once.
 
@@ -474,9 +478,9 @@ builds both from nothing, for a normal x86_64 PC and for a Raspberry Pi.
 | Piece | What it is | Where it lives |
 |---|---|---|
 | Patch `0054-add-ac4-decoder-for-atsc-3-0.patch` | The AC-4 decoder itself, from the Jellyfin project | `debian/patches/` of [jellyfin/jellyfin-ffmpeg](https://github.com/jellyfin/jellyfin-ffmpeg), tag `v8.1.2-5` |
-| Patch `0101-ac4dec-reject-damaged-frames-instead-of-asserting.patch` | Our fix, see below | Added to that series in the fork below; also in `packaging/patches/` of [atsc3-player](https://github.com/majortom9/atsc3-player) |
-| [majortom9/jellyfin-ffmpeg](https://github.com/majortom9/jellyfin-ffmpeg), branch `atsc3-ac4` | jellyfin-ffmpeg `v8.1.2-5` with 0101 appended to `debian/patches/series`: the full patch series, 0054 and 0101 included, ready to apply | **Use this on x86_64** |
-| [majortom9/rpi-ffmpeg](https://github.com/majortom9/rpi-ffmpeg), branch `ac4` | Raspberry Pi's ffmpeg fork (`test/8.1.2/main`, which drives the Pi 4's HEVC hardware decoder) with 0054 and 0101 already applied as two commits | **Use this on a Raspberry Pi** |
+| Patches `0101-ac4dec-reject-damaged-frames-instead-of-asserting.patch` and `0102-ac4dec-reset-decoder-on-errors-and-out-of-range-output.patch` | Our fixes, see below | Added to that series in the fork below; also in `packaging/patches/` of [atsc3-player](https://github.com/majortom9/atsc3-player) |
+| [majortom9/jellyfin-ffmpeg](https://github.com/majortom9/jellyfin-ffmpeg), branch `atsc3-ac4` | jellyfin-ffmpeg `v8.1.2-5` with 0101 and 0102 appended to `debian/patches/series`: the full patch series, 0054, 0101 and 0102 included, ready to apply | **Use this on x86_64** |
+| [majortom9/rpi-ffmpeg](https://github.com/majortom9/rpi-ffmpeg), branch `ac4` | Raspberry Pi's ffmpeg fork (`test/8.1.2/main`, which drives the Pi 4's HEVC hardware decoder) with 0054, 0101 and 0102 already applied as commits | **Use this on a Raspberry Pi** |
 
 Both are ffmpeg 8.1.2. Everything is installed **next to** your system
 ffmpeg, never over it. Your distribution's ffmpeg keeps serving everything
@@ -489,6 +493,20 @@ damaged frame, so without 0101 mpv crashes sooner or later. With it:
 
 - a reserved `frame_rate_index` → `AVERROR_INVALIDDATA` (that frame is dropped)
 - an out-of-range `max_sfb` → that channel is silent for that frame
+
+**Patch 0102: recover instead of buzzing.** A damaged frame that still
+parses can leave huge values in the state the decoder carries from frame to
+frame. Without 0102, every later frame then decodes to full-scale noise: a
+loud, permanent buzz until the player is restarted. With it:
+
+- on any decode error the decoder resets to exactly a freshly opened one and
+  resumes at the next AC-4 I-frame (every 2 seconds on the tested station),
+  so a damaged frame costs about a second of silence
+- a frame that decodes to NaN or to more than 32× full scale is treated as
+  an error, never output
+
+mpv then logs `Error decoding audio`, `Invalid audio PTS` and an A/V-desync
+warning once, and plays on normally.
 
 ### x86_64 (Ubuntu, Linux Mint, Arch, Manjaro)
 
@@ -532,7 +550,7 @@ mkdir -p ~/src && cd ~/src
 git clone -b atsc3-ac4 --depth 1 https://github.com/majortom9/jellyfin-ffmpeg.git
 cd jellyfin-ffmpeg
 
-# apply the whole jellyfin patch series (0054 and 0101 included), in order
+# apply the whole jellyfin patch series (0054, 0101 and 0102 included), in order
 while read -r p; do
   case "$p" in ''|\#*) continue ;; esac
   patch -Np1 -i "debian/patches/$p" || break
@@ -832,7 +850,7 @@ Some of the services in the tested multiplex's SLT (485 MHz, 10 services in all)
 
 ### jellyfin-ffmpeg
 
-- Patch 0101, see [section 9](#9-ac-4-audio-ffmpeg-and-mpv).
+- Patches 0101 and 0102, see [section 9](#9-ac-4-audio-ffmpeg-and-mpv).
 
 ### updateDVB
 
@@ -852,6 +870,7 @@ Some of the services in the tested multiplex's SLT (485 MHz, 10 services in all)
 | "Raw sockets require root privileges or setcap" | `setcap` missing. It's lost on every rebuild or venv recreate |
 | Listener stuck at "waiting for init" | Init segments come on a carousel; allow a couple of minutes. Check `ATSC3_AUTOPLAY_SERVICE_ID` and the track prefixes match files under `route/<id>/` |
 | mpv aborts with `Assertion ... ac4dec.c` | The decoder lacks patch 0101 |
+| Audio turns into a loud, constant buzz after some minutes | The decoder lacks patch 0102; restarting mpv clears it until the next damaged frame |
 | Video, no audio | The player has no AC-4 decoder (VLC, stock ffmpeg) |
 | `rmmod` hangs | A process still holds the frontend (`atsc3-zap`, updateDVB, a player). Close it first |
 | ATSC 3.0 tune rejected: "Delivery system N not supported" | The tool and the kernel disagree on `SYS_ATSC3`. Rebuild the tool against the running kernel's headers |
@@ -864,9 +883,11 @@ Some of the services in the tested multiplex's SLT (485 MHz, 10 services in all)
   receiver for those. Unencrypted channels play fine.
 - Signed SLS is accepted **unverified**. Long ALP packets carrying LLS
   CertificationData arrive truncated, so the signature chain can't be built.
-- A media segment occasionally arrives one packet short. The Python player
-  pads it so playback continues, with a brief glitch. The listener doesn't
-  pad.
+- ROUTE packets are occasionally lost before they reach the player (on the
+  tested setup, roughly one audio and several video packets every couple of
+  minutes; where exactly they're lost is still being investigated). Both
+  players keep going: a damaged audio frame costs about a second of silence
+  with patch 0102, and a damaged video frame a brief glitch.
 - Only ROUTE/DASH has been exercised live. The tested market is ROUTE-only;
   the MMT code paths exist but are untested here.
 - updateDVB: terrestrial spectrum scans use the per-channel path rather than
