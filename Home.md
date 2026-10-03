@@ -20,7 +20,7 @@ multiplex, both locally on the tuner host and remotely over the LAN:
 3. [Repositories](#3-repositories)
 4. [Kernel driver](#4-kernel-driver)
 5. [Tuning](#5-tuning)
-6. [Player A: atsc3-player (Python)](#6-player-a-atsc3-player-python)
+6. [Player A: atsc3-gui and atsc3-player (Python)](#6-player-a-atsc3-gui-and-atsc3-player-python)
 7. [Player B: libatsc3 listener (C, terminal UI)](#7-player-b-libatsc3-listener-c-terminal-ui)
 8. [ATSC 1.0 with updateDVB](#8-atsc-10-with-updatedvb)
 9. [AC-4 audio: ffmpeg and mpv](#9-ac-4-audio-ffmpeg-and-mpv)
@@ -49,10 +49,10 @@ multiplex, both locally on the tuner host and remotely over the LAN:
 └──────────────────────────────────────────────────────────────────┘
     │                                   │
     ▼                                   ▼
- updateDVB (ATSC 1.0)          atsc3-zap / updateDVB tune + lock
- PSIP, PID tree, play          then one of:
-                                 • atsc3-player.py  (Python, no deps)
-                                 • libatsc3 listener (C, ncurses TUI)
+ updateDVB (ATSC 1.0)          one of:
+ PSIP, PID tree, play            • atsc3-gui (tunes, SLT, guide, plays)
+                                 • atsc3-zap + atsc3-player.py
+                                 • atsc3-zap + libatsc3 listener (TUI)
                                         │
                      local mpv / ffplay │ HTTP streams
                                         ▼
@@ -207,6 +207,10 @@ interface. `ethtool -S alp0` shows ALP protocol counters.
 A tune must lock the demodulator **and** have `alp0` up before any ATSC 3.0
 IP traffic reaches userspace.
 
+**atsc3-gui ([section 6](#6-player-a-atsc3-gui-and-atsc3-player-python))
+does both by itself**: pick the channel and press Tune. The tools below are
+for the command line and the other players.
+
 ### atsc3-zap (command line)
 
 ```sh
@@ -265,61 +269,118 @@ No IP address on `alp0` is needed for the players below: both capture raw.
 
 ---
 
-## 6. Player A: atsc3-player (Python)
+## 6. Player A: atsc3-gui and atsc3-player (Python)
 
-A single-file ATSC 3.0 ROUTE/DASH receiver: raw capture on `alp0`, its own
-LCT/ALC reassembly, local mpv playback and/or two HTTP live streams. Standard
-library only.
+[majortom9/atsc3-player](https://github.com/majortom9/atsc3-player) is a
+complete ATSC 3.0 receiver in Python with two front ends over one package
+(`atsc3player/`):
+
+- **atsc3-gui** (GTK 4): tunes, lists the services, shows the programme
+  guide, plays in mpv-ac4, serves on the LAN. No atsc3-zap needed.
+- **atsc3-player.py** (command line): the same receiver for a tuner that is
+  already locked; handy over ssh or in scripts.
+
+What it does, beyond capture and playback:
+
+- **Tuning** (`atsc3player/tuner.py`, ported from atsc3-zap): finds the
+  ATSC 3.0 tuner by itself, whichever adapter number it has; auto or manual
+  PLPs; SNR/signal on lock; brings `alp0` up after lock and down on exit.
+- **Service list** from the SLT. On the tested station the SLT sits inside a
+  signed LLS multi-table. Protected (DRM), app-based and ESG services are
+  shown greyed out.
+- **Tracks from the signalling:** each service's S-TSID and MPD say which
+  transport session carries the video and each audio language, so every
+  broadcast service plays, in the language you choose.
+- **Internet-delivered services** (on the tested multiplex: T2 and PBTV).
+  The broadcast carries only their manifest, with an https BaseURL and no
+  S-TSID. The app downloads the segments from the station's server, at the
+  highest quality up to 1080p, and serves them like a broadcast service.
+  These are unencrypted; DRM-protected services stay unsupported.
+- **Programme guide (ESG, A/332):** collected in the background from the ESG
+  service. It gives station logos, now/next per service, a 72-hour guide with
+  descriptions, ratings and posters, and the current programme in mpv's
+  title.
 
 ### Setup
 
-```sh
-git clone https://github.com/majortom9/atsc3-player.git
-python3 -m venv --copies ~/atsc3-env
-sudo setcap cap_net_raw+ep "$(readlink -f ~/atsc3-env/bin/python3)"
-cp atsc3-player/atsc3-player.py ~/atsc3-env/
-```
-
-`--copies` matters. Without it, `setcap` would land on the system Python and
-give every Python program raw-socket access.
-
-### Run
+Needs PyGObject with GTK 4 from the system
+(`pacman -S python-gobject gtk4`, or `apt install python3-gi gir1.2-gtk-4.0`)
+and an AC-4 capable mpv ([section 9](#9-ac-4-audio-ffmpeg-and-mpv)).
 
 ```sh
-source ~/atsc3-env/bin/activate
-cd ~/atsc3-env
-python atsc3-player.py alp0                 # local mpv + HTTP
-python atsc3-player.py alp0 --serve-only    # HTTP only
+git clone https://github.com/majortom9/atsc3-player.git ~/atsc3-player
+python3 -m venv --copies --system-site-packages ~/atsc3-gui-env
+sudo setcap cap_net_raw,cap_net_admin+ep "$(readlink -f ~/atsc3-gui-env/bin/python3)"
 ```
 
-- Positional arguments: `interface target_ip port`. Defaults are
-  `alp0 239.255.29.1 5002`, the ROUTE session of the tested service. Use the
-  `sls_destination_ip_address` of your service from the SLT (the listener TUI
-  shows it).
-- HTTP on port **8080**: `/video.mp4` and `/audio.mp4`. The exact `mpv`
-  command for remote viewing is printed at start-up.
-- Stop with `q` in mpv or Ctrl+C. A second Ctrl+C forces an exit.
+- `--copies`: the venv gets its own Python binary, so the capabilities don't
+  land on the system Python.
+- `--system-site-packages`: the venv sees the system's PyGObject/GTK 4.
+- `cap_net_raw` for capturing on `alp0`, `cap_net_admin` for bringing it up
+  and down. Redo `setcap` after recreating the venv or a Python update.
+
+mpv-ac4 is found automatically, in this order:
+1. `/usr/bin/mpv-ac4` (the Raspberry Pi package)
+2. `~/local/mpv-ac4/bin/mpv` with `~/local/jellyfin-ffmpeg-dev/lib` (the
+   x86_64 build)
+3. `mpv` on the PATH
+
+### The GUI
+
+```sh
+cd ~/atsc3-player && ~/atsc3-gui-env/bin/python3 atsc3-gui.py
+```
+
+1. **Tune:** pick the RF channel, leave PLPs blank (auto) or enter e.g.
+   `0,1`, press **Tune**. When locked, the status line shows SNR and signal
+   strength.
+2. **Pick a service** from the list. Logos and now/next appear once the
+   guide has arrived, after a minute or two.
+3. **Play** opens mpv-ac4 in its own window. **Audio** switches language.
+4. **Serve on LAN** shows the `mpv http://TUNER-HOST:8080/...` command for
+   other machines.
+5. **Guide:** channels, schedule and details. **Watch**, or double-clicking
+   what's on now, plays it.
+6. **Stop tuner**, or closing the window, releases everything and takes
+   `alp0` down.
+
+Started over ssh (`ssh -X`), the GUI offers *Show video on this machine's own
+screen*. Leave it ticked, so mpv opens on the tuner machine's display rather
+than through the (far too slow) X forwarding.
+
+Settings are kept in `~/.config/atsc3-player/config.json`.
+
+### The command line
+
+```sh
+P=~/atsc3-gui-env/bin/python3; cd ~/atsc3-player
+$P -m atsc3player.tuner 485000000 --plp 0,1      # tune and bring alp0 up (Ctrl+C stops)
+$P atsc3-player.py --list                        # services in the SLT
+$P atsc3-player.py --service 5002 --lang spa     # play, Spanish audio
+$P atsc3-player.py --service 5001 --serve-only   # serve on the LAN only
+$P atsc3-player.py alp0 239.255.29.1 5002        # by SLS address, without the SLT
+```
+
+HTTP is on port **8080** (`--http-port`): `/video.mp4` and `/audio.mp4`. The
+exact remote `mpv` command is printed at start-up.
 
 ### Internals
 
-- The cache is `/tmp/atsc3_cache`: about the last 60 segments, plus init
-  segments (kept across restarts, since the broadcast only resends them on its
-  carousel).
-- Tracks by TSI (`TRACKS` at the top of the script). On the tested station,
-  `100` is HEVC video, `200` English AC-4, `201` Spanish, `300` captions.
-- A carousel restart (`is_retransmission_restart`) finalizes an object, which
-  is how init segments complete.
-- **Packets are placed by `start_offset`**, ROUTE's byte offset of each
-  packet within its object. A lost packet leaves a zero-filled hole in place
-  and damages only the frame it falls in; nothing after it shifts.
-- **Segment sanitizer.** A segment that doesn't start with a valid MP4 box
-  (for example, one whose first packet was lost) is dropped. One whose last
-  packet was lost is zero-padded to its declared size, so a demuxer reading
-  a pipe stays aligned.
-- Each HTTP viewer joins at the newest segment. Several viewers can watch at
-  once.
-
-The project README has a troubleshooting section for this player.
+- **One capture thread** splits `alp0` traffic: LLS, the selected service's
+  ROUTE session, and the ESG's ROUTE session.
+- **Packets are placed by `start_offset`,** ROUTE's byte offset of each
+  packet within its object. A lost packet leaves a hole in place and damages
+  only the frame it falls in.
+- **Objects are finalized** on a carousel restart, the LCT B flag, or a few
+  seconds without new packets.
+- **Only the tracks being played are stored,** and init segments are known
+  by their S-TSID TOI. The cache is per running instance, under
+  `$XDG_RUNTIME_DIR`, with the last ~2 minutes of segments.
+- **Segment sanitizer:** a segment that doesn't start with a valid MP4 box
+  is dropped; a short last `mdat` is zero-padded so a demuxer reading a pipe
+  stays aligned.
+- **Signalling tests:** `python3 -m tests.test_signalling` checks the SLT and
+  SLS parsers against signalling recorded from a live multiplex.
 
 ---
 
@@ -780,12 +841,15 @@ current segment.
 Raspberry Pi at the antenna), stop it decoding anything:
 
 ```sh
-python atsc3-player.py alp0 --serve-only
+python atsc3-player.py --service 5002 --serve-only
 ATSC3_PLAYER_DISABLE=1 ATSC3_AUTOPLAY_SERVICE_ID=5002 ./atsc3_listener_metrics_ncurses_httpd_isobmff alp0
 ```
 
-The tuner host then only captures, reassembles and serves. All HEVC and AC-4
-decoding happens in mpv on the viewing machine.
+In atsc3-gui, the same is **Serve on LAN** without pressing Play. The tuner
+host then only captures, reassembles and serves. All HEVC and AC-4 decoding
+happens in mpv on the viewing machine. For internet-delivered services, the
+tuner host also downloads the video (about 7-8 Mbit/s at 1080p) and passes
+it on.
 
 ---
 
@@ -895,8 +959,10 @@ Some of the services in the tested multiplex's SLT (485 MHz, 10 services in all)
   the driver's sweep (a leftover point-count check). After TS parsing
   finishes, the displayed bitrate can creep upward; still being
   investigated.
-- A single `atsc3-play <freq> --service <name>` command wrapping tune + play
-  doesn't exist yet. It's two steps: tune, then run a player.
+- atsc3-gui: services whose components are on a second ROUTE session, and
+  MMT services, aren't supported yet (none on the tested multiplex). There's
+  no channel scan yet; pick the RF channel by hand. With two ATSC 3.0 tuners
+  plugged in, the first one is used.
 - Raspberry Pi: the in-tree it930x stack is in the rpi72 kernel packages
   (Pi 4 and Pi 3B). On a Pi 4 it's tested with the tuner (2026-09-29): the
   af9035 → it930x hand-off, `atsc3-zap` and the listener serving to mpv on
@@ -915,7 +981,8 @@ Some of the services in the tested multiplex's SLT (485 MHz, 10 services in all)
 ## 15. Credits and licensing
 
 - **koreapyj** (Yoonji Park): the original cxd28xx driver, `alp.ko` and
-  `atsc3-zap`, GPL-2.0.
+  `atsc3-zap`, GPL-2.0. atsc3-player's tuner module ports atsc3-zap's
+  tuning logic, so atsc3-player is GPL-2.0-only as well.
 - **Jason Justman** and contributors: libatsc3; **kansonkong**: the fork this
   one is based on.
 - **Jellyfin** team: jellyfin-ffmpeg and its AC-4 decoder.
