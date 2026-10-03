@@ -9,7 +9,8 @@ Everything described here has been run against a live over-the-air ATSC 3.0
 multiplex, both locally on the tuner host and remotely over the LAN:
 
 - HEVC 720p60 video with 12-channel Dolby AC-4 audio, A/V in sync.
-- ATSC 1.0 (8-VSB) with full PSIP parsing and playback.
+- ATSC 1.0 (8-VSB) with full PSIP parsing and playback, in updateDVB and
+  in atsc3-gui, which keeps one scanned channel list of both standards.
 
 ---
 
@@ -272,11 +273,12 @@ No IP address on `alp0` is needed for the players below: both capture raw.
 ## 6. Player A: atsc3-gui and atsc3-player (Python)
 
 [majortom9/atsc3-player](https://github.com/majortom9/atsc3-player) is a
-complete ATSC 3.0 receiver in Python with two front ends over one package
-(`atsc3player/`):
+complete ATSC 3.0 and ATSC 1.0 receiver in Python with two front ends over
+one package (`atsc3player/`):
 
-- **atsc3-gui** (GTK 4): tunes, lists the services, shows the programme
-  guide, plays in mpv-ac4, serves on the LAN. No atsc3-zap needed.
+- **atsc3-gui** (GTK 4): scans for channels of both standards, tunes, shows
+  the programme guide, plays in mpv-ac4, serves on the LAN. No atsc3-zap
+  needed.
 - **atsc3-player.py** (command line): the same receiver for a tuner that is
   already locked; handy over ssh or in scripts.
 
@@ -300,6 +302,17 @@ What it does, beyond capture and playback:
   service. It gives station logos, now/next per service, a 72-hour guide with
   descriptions, ratings and posters, and the current programme in mpv's
   title.
+- **ATSC 1.0** (`atsc1.py`, `psip.py`, `ts.py`): with `alp0` down, the
+  8-VSB transport stream comes out of the DVB demux. The app reads it from
+  `dvr0`, parses PAT/PMT and PSIP (MGT, TVCT/CVCT, STT, EIT, ETT), and serves
+  the chosen virtual channel as one MPEG-TS at `/live.ts`, with the PAT
+  rewritten to list only that program. PSIP gives the channel names,
+  now/next and the guide; the PMT gives the audio languages.
+- **Channel scan** (`scan.py`): every RF channel 2-36, first as ATSC 1.0
+  (1.5 s to lock, then up to 4 s for the virtual channel table), then as
+  ATSC 3.0 (3 s to lock, then up to 6 s for the SLT). A full scan takes about
+  two minutes; on the tested market it found 12 ATSC 1.0 RF channels and one
+  ATSC 3.0 multiplex, about 80 channels in all.
 
 ### Setup
 
@@ -331,24 +344,36 @@ mpv-ac4 is found automatically, in this order:
 cd ~/atsc3-player && ~/atsc3-gui-env/bin/python3 atsc3-gui.py
 ```
 
-1. **Tune:** pick the RF channel, leave PLPs blank (auto) or enter e.g.
-   `0,1`, press **Tune**. When locked, the status line shows SNR and signal
-   strength.
-2. **Pick a service** from the list. Logos and now/next appear once the
-   guide has arrived, after a minute or two.
-3. **Play** opens mpv-ac4 in its own window. **Audio** switches language.
-4. **Serve on LAN** shows the `mpv http://TUNER-HOST:8080/...` command for
-   other machines.
-5. **Guide:** channels, schedule and details. **Watch**, or double-clicking
-   what's on now, plays it.
-6. **Stop tuner**, or closing the window, releases everything and takes
+1. **Scan** once (about two minutes, cancellable). The result is one
+   channel list of both standards, sorted by channel number, each row tagged
+   ATSC 1.0 or ATSC 3.0 with its RF channel. It is saved, and a new scan
+   replaces it.
+2. **Pick a channel.** Clicking it tunes its RF channel and standard if
+   needed (taking `alp0` up for ATSC 3.0, down for ATSC 1.0);
+   double-clicking or Enter also plays it. Logos and now/next appear once
+   the guide has arrived: a minute or two for the ESG, seconds for PSIP.
+3. **Play** opens mpv-ac4 in its own window. **Audio** switches language; on
+   ATSC 1.0 mpv changes track without restarting.
+4. **Tune by hand:** RF channel, standard (**Auto** uses the scan's answer,
+   else tries ATSC 1.0 and then ATSC 3.0), PLPs for ATSC 3.0 (blank = auto,
+   or e.g. `0,1`), **Tune**. Channels found this way join the list. When
+   locked, the status line shows SNR and signal strength.
+5. **Serve on LAN** shows the command for other machines:
+   `mpv http://TUNER-HOST:8080/video.mp4 --audio-file=...audio.mp4` for
+   ATSC 3.0, `mpv http://TUNER-HOST:8080/live.ts` for ATSC 1.0.
+6. **Guide:** channels, schedule and details: the ATSC 3.0 ESG plus the PSIP
+   guide of each ATSC 1.0 RF channel tuned this session (PSIP only covers its
+   own multiplex). **Watch**, or double-clicking what's on now, tunes to it
+   and plays it.
+7. **Stop tuner**, or closing the window, releases everything and takes
    `alp0` down.
 
 Started over ssh (`ssh -X`), the GUI offers *Show video on this machine's own
 screen*. Leave it ticked, so mpv opens on the tuner machine's display rather
 than through the (far too slow) X forwarding.
 
-Settings are kept in `~/.config/atsc3-player/config.json`.
+Settings, including the scanned channel list, are kept in
+`~/.config/atsc3-player/config.json`.
 
 ### The command line
 
@@ -363,6 +388,14 @@ $P atsc3-player.py alp0 239.255.29.1 5002        # by SLS address, without the S
 
 HTTP is on port **8080** (`--http-port`): `/video.mp4` and `/audio.mp4`. The
 exact remote `mpv` command is printed at start-up.
+
+The scan and ATSC 1.0 have command-line tools too:
+
+```sh
+$P -m atsc3player.scan                                   # scan RF 2-36
+$P -m atsc3player.atsc1 581000000                        # 8-VSB: list virtual channels
+$P -m atsc3player.atsc1 581000000 --channel 29.1 --lan   # serve 29.1 at /live.ts
+```
 
 ### Internals
 
@@ -380,7 +413,9 @@ exact remote `mpv` command is printed at start-up.
   is dropped; a short last `mdat` is zero-padded so a demuxer reading a pipe
   stays aligned.
 - **Signalling tests:** `python3 -m tests.test_signalling` checks the SLT and
-  SLS parsers against signalling recorded from a live multiplex.
+  SLS parsers against signalling recorded from a live multiplex;
+  `python3 -m tests.test_psip` checks the ATSC 1.0 PAT/PMT/PSIP parsers
+  against 25 s of PSI packets from a live 8-VSB multiplex.
 
 ---
 
@@ -506,8 +541,10 @@ while choosing an ID.
 
 ## 8. ATSC 1.0 with updateDVB
 
-ATSC 1.0 needs no ATSC 3.0 machinery. Select **ATSC** (the default for this
-tuner) in updateDVB and tune a channel:
+ATSC 1.0 needs no ATSC 3.0 machinery. atsc3-gui plays it too (section 6),
+from the same scanned list as the ATSC 3.0 services. For the full PSIP/PID
+tree, select **ATSC** (the default for this tuner) in updateDVB and tune a
+channel:
 
 - The PSIP/PID tree fills in (VCT, EIT, program PIDs).
 - The bitrate readout is correct (about 19.4 Mbit/s for a full 8-VSB mux).
@@ -826,15 +863,19 @@ Start either player on the tuner host, then on any LAN machine with the AC-4
 capable mpv:
 
 ```sh
-# atsc3-player.py
+# atsc3-player.py / atsc3-gui, ATSC 3.0
 mpv http://TUNER-HOST:8080/video.mp4 --audio-file=http://TUNER-HOST:8080/audio.mp4
+
+# atsc3-gui, ATSC 1.0 (one MPEG-TS with every audio track; --alang=spa picks Spanish)
+mpv http://TUNER-HOST:8080/live.ts
 
 # libatsc3 listener
 mpv http://TUNER-HOST:8889/ --audio-file=http://TUNER-HOST:8890/
 ```
 
 Open the ports in the tuner host's firewall if it has one. Each stream is a
-live fragmented MP4, so seeking is not supported. Joining starts at the
+live fragmented MP4 (or, for ATSC 1.0, a live MPEG-TS), so seeking is not
+supported. Joining starts at the
 current segment.
 
 **Serve only.** When nobody watches on the tuner host itself (for example a
@@ -960,9 +1001,12 @@ Some of the services in the tested multiplex's SLT (485 MHz, 10 services in all)
   finishes, the displayed bitrate can creep upward; still being
   investigated.
 - atsc3-gui: services whose components are on a second ROUTE session, and
-  MMT services, aren't supported yet (none on the tested multiplex). There's
-  no channel scan yet; pick the RF channel by hand. With two ATSC 3.0 tuners
-  plugged in, the first one is used.
+  MMT services, aren't supported yet (none on the tested multiplex). With two
+  ATSC 3.0 tuners plugged in, the first one is used.
+- atsc3-gui, ATSC 1.0: Huffman-compressed PSIP text (A/65 Annex C, rare in
+  practice) shows as blank titles. The PSIP guide of an RF channel is only
+  known after tuning it, and only for the current session. The scan covers
+  US RF channels 2-36.
 - Raspberry Pi: the in-tree it930x stack is in the rpi72 kernel packages
   (Pi 4 and Pi 3B). On a Pi 4 it's tested with the tuner (2026-09-29): the
   af9035 → it930x hand-off, `atsc3-zap` and the listener serving to mpv on
