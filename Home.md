@@ -344,6 +344,18 @@ mpv-ac4 is found automatically, in this order:
 cd ~/atsc3-player && ~/atsc3-gui-env/bin/python3 atsc3-gui.py
 ```
 
+Or install the wrapper once and start it as plain `atsc3-gui` from
+anywhere. It always runs the venv's Python (the one with the
+capabilities) and warns if `setcap` has been lost:
+
+```sh
+sudo install -m 755 ~/atsc3-player/packaging/atsc3-gui /usr/local/bin/
+```
+
+It looks for the checkout in `~/atsc3-player`, then `~/atsc3-gui`, and the
+venv in `~/atsc3-gui-env`; set `ATSC3_GUI_DIR` or `ATSC3_GUI_PYTHON` if
+yours are elsewhere.
+
 1. **Scan** once (about two minutes, cancellable). The result is one
    channel list of both standards, sorted by channel number, each row tagged
    ATSC 1.0 or ATSC 3.0 with its RF channel. It is saved, and a new scan
@@ -357,7 +369,10 @@ cd ~/atsc3-player && ~/atsc3-gui-env/bin/python3 atsc3-gui.py
 4. **Tune by hand:** RF channel, standard (**Auto** uses the scan's answer,
    else tries ATSC 1.0 and then ATSC 3.0), PLPs for ATSC 3.0 (blank = auto,
    or e.g. `0,1`), **Tune**. Channels found this way join the list. When
-   locked, the status line shows SNR and signal strength.
+   locked, the status line shows SNR and signal strength, re-read every two
+   seconds while **Live signal** is ticked, so you can watch the effect of
+   aiming the antenna. Untick it if playback stutters: each read is a burst
+   of I2C traffic over the USB link that carries the stream.
 5. **Serve on LAN** shows the command for other machines:
    `mpv http://TUNER-HOST:8080/video.mp4 --audio-file=...audio.mp4` for
    ATSC 3.0, `mpv http://TUNER-HOST:8080/live.ts` for ATSC 1.0.
@@ -974,6 +989,7 @@ Some of the services in the tested multiplex's SLT (485 MHz, 10 services in all)
 | Only a few packets per second on `alp0` | Only the signalling PLP is selected. Tune with `--plp 0,1` or leave PLP unset for auto |
 | `alp0` shows `NO-CARRIER` | Not locked, or the interface is down. With updateDVB, `sudo ip link set alp0 up` |
 | "Raw sockets require root privileges or setcap" | `setcap` missing. It's lost on every rebuild or venv recreate |
+| atsc3-gui: "Locked, but can't bring the ALP interface up: [Errno 1] Operation not permitted" | The GUI was started with a Python that lacks `cap_net_admin`: usually plain `python3` instead of `~/atsc3-gui-env/bin/python3`. Use the `atsc3-gui` wrapper. If `getcap` shows the capabilities but it still fails, check for a `nosuid` mount (`findmnt -T ~/atsc3-gui-env`) or `NoNewPrivs: 1` in `/proc/self/status` |
 | Listener stuck at "waiting for init" | Init segments come on a carousel; allow a couple of minutes. Check `ATSC3_AUTOPLAY_SERVICE_ID` and the track prefixes match files under `route/<id>/` |
 | mpv aborts with `Assertion ... ac4dec.c` | The decoder lacks patch 0101 |
 | Audio turns into a loud, constant buzz after some minutes | The decoder lacks patch 0102; restarting mpv clears it until the next damaged frame |
