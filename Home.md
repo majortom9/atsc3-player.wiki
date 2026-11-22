@@ -359,7 +359,11 @@ yours are elsewhere.
 1. **Scan** once (about two minutes, cancellable). The result is one
    channel list of both standards, sorted by channel number, each row tagged
    ATSC 1.0 or ATSC 3.0 with its RF channel. It is saved, and a new scan
-   replaces it.
+   replaces it. Every scan, even a cancelled one, also writes a report to
+   `/tmp/atsc3-scan-DATE-TIME.txt` (the path is shown in the status line):
+   one line per RF channel (no lock, ATSC 1.0 or ATSC 3.0, SNR and signal
+   level), then what each locked one carries: channels, the ATSC 3.0 BSID
+   and service types (DRM flagged), the ATSC 1.0 video and audio streams.
 2. **Pick a channel.** Clicking it tunes its RF channel and standard if
    needed (taking `alp0` up for ATSC 3.0, down for ATSC 1.0);
    double-clicking or Enter also plays it. Logos and now/next appear once
